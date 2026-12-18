@@ -14,29 +14,105 @@
 namespace UiAnim
 {
 	// Anim //	
+	struct FKey
+	{
+		TWeakObjectPtr<UWidget> Widget;
+		EAnimType Type = EAnimType::Fade;
+		
+		bool operator==(const FKey& Other) const { return Widget == Other.Widget && Type == Other.Type; }
+		friend uint32 GetTypeHash(const FKey& Key)
+		{
+			return HashCombine(GetTypeHash(Key.Widget), static_cast<uint32>(Key.Type));
+		}
+	};
+	
 	struct  FActiveAnim
 	{
 		FTSTicker::FDelegateHandle Handle;
 		FVector2D Origin = FVector2D::ZeroVector;
 	};
-	using FAnimMap = TMap<TWeakObjectPtr<UWidget>,FActiveAnim>;
 	
-	static FAnimMap FadeAnims;
-	static FAnimMap ShakeAnims;
-	static FAnimMap PulseAnims;
+	static TMap<FKey,FActiveAnim> ActiveAnim;
 	
-	static TOptional<FVector2D> Cancel(FAnimMap& Map, UWidget* Widget)
+	struct FTweenContext
 	{
-		const TWeakObjectPtr<UWidget> Key(Widget);
-		if (FActiveAnim* Active = Map.Find(Key))
+		UWidget* Widget = nullptr;
+		float Alpha = 0.0f;
+		float Elapsed = 0.0f;
+		FVector2D Origin;
+	};
+	
+	struct FTweenParams
+	{
+		EAnimType Type = EAnimType::Fade;
+		float Duration = 0.3f;
+		float StartDelay = 0.0f;
+		bool BInfinite = false;
+		FVector2D FallBackOrigin = FVector2D::ZeroVector;
+	};
+	
+	static TOptional<FVector2D> Cancel(UWidget* Widget, EAnimType Type)
+	{
+		const FKey Key{Widget, Type}; 
+		if (FActiveAnim* Active = ActiveAnim.Find(Key))
 		{
 			FTSTicker::GetCoreTicker().RemoveTicker(Active->Handle);
 			const FVector2D Origin = Active->Origin;
-			Map.Remove(Key);
+			ActiveAnim.Remove(Key);
 			return Origin;
 		}
 		return TOptional<FVector2D>();
-	}	
+	}
+	
+	static void RunTween(UWidget* Widget, FTweenParams Params, FOnUiAnimFinished OnFinished, TFunction<void(const FTweenContext&)> OnUpdate, TFunction<void(const FTweenContext&)> OnComplete = nullptr)
+	{
+		if (!Widget) return;
+		
+		const FVector2D Origin = Cancel(Widget,Params.Type).Get(Params.FallBackOrigin);
+		
+		if (!Params.BInfinite && Params.Duration <= KINDA_SMALL_NUMBER && Params.StartDelay <= KINDA_SMALL_NUMBER)
+		{
+			const FTweenContext Ctx{Widget,1.0f,0.0f,Origin};
+			OnUpdate(Ctx);
+			if (OnComplete) OnComplete(Ctx);
+			OnFinished.ExecuteIfBound(Widget);
+			return;
+		}
+		
+		Params.Duration = FMath::Max(Params.Duration,KINDA_SMALL_NUMBER);
+		
+		const FKey Key{Widget,Params.Type};
+		
+		FActiveAnim Anim;
+		Anim.Origin = Origin;
+		Anim.Handle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([Key,Params,Origin,OnFinished,OnUpdate = MoveTemp(OnUpdate), OnComplete = MoveTemp(OnComplete),Elapsed = -Params.StartDelay](float DeltaTime) mutable -> bool
+		{
+			UWidget* W = Key.Widget.Get();
+			if (!W)
+			{
+				ActiveAnim.Remove(Key);
+				return false;
+			}
+			
+			Elapsed += DeltaTime;
+			if (Elapsed < 0.0f) return true;
+			
+			const float Alpha = Params.BInfinite ? 0.0f : FMath::Clamp(Elapsed / Params.Duration,0.0f,1.0f);
+			const FTweenContext Ctx{W,Alpha,Elapsed,Origin};
+			
+			OnUpdate(Ctx);
+			
+			if (!Params.BInfinite && Alpha >= 1.0f)
+			{
+				if (OnComplete) OnComplete(Ctx);
+				ActiveAnim.Remove(Key);
+				OnFinished.ExecuteIfBound(W);
+				return false;
+			}
+			return true;
+		}));
+		ActiveAnim.Add(Key,Anim);
+	}
 	
 	// Curve //
 	
@@ -105,93 +181,48 @@ void UUiUtillities::FadeWidget(UWidget* Widget, FOnUiAnimFinished OnFinished, co
 {
 	if (!Widget) return;
 	
-	UiAnim::Cancel(UiAnim::FadeAnims, Widget);
+	const UiAnim::FCurveEval Eval = UiAnim::MakeEval(Curve);
 	Widget->SetRenderOpacity(From);
 	
-	if (Duration <= KINDA_SMALL_NUMBER)
-	{
-		Widget->SetRenderOpacity(To);
-		OnFinished.ExecuteIfBound(Widget);
-		return;
-	}
-		
-	const TWeakObjectPtr<UWidget> WeakWidget(Widget);
+	UiAnim::FTweenParams P;
+	P.Type = EAnimType::Fade;
+	P.Duration = Duration;
 	
-	const UiAnim::FCurveEval Eval = UiAnim::MakeEval(Curve);
-	
-	
-	UiAnim::FActiveAnim Anim;
-	Anim.Handle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([WeakWidget,OnFinished, Eval, From, To, Duration,Elapsed = 0.0f](float DeltaTime) mutable-> bool
-	{
-		UWidget* W = WeakWidget.Get();
-		if (!W)
+	UiAnim::RunTween(Widget, P, OnFinished,
+		[Eval, From, To](const UiAnim::FTweenContext& C)
 		{
-			UiAnim::FadeAnims.Remove(WeakWidget);
-			return false;
-		}
-			
-		Elapsed += DeltaTime;
-		const float Alpha = FMath::Clamp((Elapsed / Duration), 0.0f, 1.0f);
-		const float Opacity = FMath::Lerp(From, To, Eval(Alpha));
-		W->SetRenderOpacity(FMath::Clamp(Opacity,0.0f,1.0f));
-			
-		if (Alpha >= 1.0f)
+			C.Widget->SetRenderOpacity(FMath::Clamp(FMath::Lerp(From, To, Eval(C.Alpha)),0.0f,1.0f));
+		},
+		[To](const UiAnim::FTweenContext& C)
 		{
-			UiAnim::FadeAnims.Remove(WeakWidget);
-			OnFinished.ExecuteIfBound(W);
-			return false;
-		}
-		return true;
-	}));
-		
-	UiAnim::FadeAnims.Add(WeakWidget,Anim);
+		C.Widget->SetRenderOpacity(To);
+		});
 }
 	
 
 void UUiUtillities::ShakeWidget(UWidget* Widget, FOnUiAnimFinished OnFinished, const FUiAnimCurve& Curve,float Intensity, float Duration, float Frequency, FVector2D Direction)
 {
 	if (!Widget) return;
-	
-	if (Duration <= KINDA_SMALL_NUMBER)
-	{
-		OnFinished.ExecuteIfBound(Widget);
-		return;
-	}
-	
-	const FVector2D Origin = UiAnim::Cancel(UiAnim::ShakeAnims, Widget).Get(Widget->GetRenderTransform().Translation);
-	
-	const FVector2D Dir = Direction.GetSafeNormal(); 
-	const TWeakObjectPtr<UWidget> WeakWidget(Widget);
-	
+
 	const UiAnim::FCurveEval Eval = UiAnim::MakeEval(Curve);
-	
-	UiAnim::FActiveAnim Anim;
-	Anim.Origin = Origin;
-	Anim.Handle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([WeakWidget, OnFinished, Eval, Origin, Dir, Intensity, Duration, Frequency,Elapsed = 0.0f](float DeltaTime) mutable-> bool
-	{
-		UWidget* W = WeakWidget.Get();
-		if (!W)
+	const FVector2D Dir = Direction.GetSafeNormal();
+
+	UiAnim::FTweenParams P;
+	P.Type = EAnimType::Shake;
+	P.Duration = Duration;
+	P.FallBackOrigin = Widget->GetRenderTransform().Translation;
+
+	UiAnim::RunTween(Widget, P, OnFinished,
+		[Eval, Dir, Intensity,Frequency](const UiAnim::FTweenContext& C)
 		{
-			UiAnim::ShakeAnims.Remove(WeakWidget);
-			return false;
-		}
-		Elapsed += DeltaTime;
-		const float Alpha = FMath::Clamp((Elapsed / Duration), 0.0f, 1.0f);
-		
-		if (Alpha >= 1.0f)
+			const float Decay = FMath::Max(0.0f,1.0f - Eval(C.Alpha));
+			const float Wave = FMath::Sin(C.Elapsed * Frequency * UE_PI * 2);
+			C.Widget->SetRenderTranslation(C.Origin + Dir * (Intensity * Decay * Wave));
+		},
+		[](const UiAnim::FTweenContext& C)
 		{
-			W->SetRenderTranslation(Origin);
-			UiAnim::ShakeAnims.Remove(WeakWidget);
-			OnFinished.ExecuteIfBound(W);
-			return false;
-		}
-		
-		const float Decay = FMath::Max(0.0f,1.0f - Eval(Alpha));
-		const float Wave = FMath::Sin(Elapsed * Frequency * UE_PI * 2);
-		W->SetRenderTranslation(Origin + Dir * (Intensity * Decay * Wave));
-		return true;
-	}));
-	UiAnim::ShakeAnims.Add(WeakWidget, Anim);
+			C.Widget->SetRenderTranslation(C.Origin);
+		});
 }
 
 
@@ -199,71 +230,53 @@ void UUiUtillities::PulseWidget(UWidget* Widget, FOnUiAnimFinished OnFinished, c
 {
 	if (!Widget || Speed <= KINDA_SMALL_NUMBER) return;
 	
-	const FVector2D Origin = UiAnim::Cancel(UiAnim::PulseAnims, Widget).Get(Widget->GetRenderTransform().Scale);
-	
-	const float TotalTime = (NumPulses > 0) ? (NumPulses/Speed) : -1.0f;
-	const TWeakObjectPtr<UWidget> WeakWidget(Widget);
-	
 	const UiAnim::FCurveEval Eval = UiAnim::MakeEval(Curve);
-	
-	UiAnim::FActiveAnim Anim;
-	Anim.Origin = Origin;
-	Anim.Handle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([WeakWidget, OnFinished, Eval, Origin, MinScale, MaxScale, Speed, TotalTime,Elapsed = 0.0f](float DeltaTime) mutable-> bool
-	{
-		UWidget* W = WeakWidget.Get();
-		if (!W)
+
+	UiAnim::FTweenParams P;
+	P.Type = EAnimType::Pulse;
+	P.BInfinite = (NumPulses <= 0);
+	P.Duration = P.BInfinite ? 0.0f : NumPulses/Speed;
+	P.FallBackOrigin = Widget->GetRenderTransform().Scale;
+
+	UiAnim::RunTween(Widget, P, OnFinished,
+		[Eval, MinScale, MaxScale,Speed](const UiAnim::FTweenContext& C)
 		{
-			UiAnim::PulseAnims.Remove(WeakWidget);
-			return false;
-		}
-		
-		Elapsed += DeltaTime;
-		
-		if (TotalTime > 0.0f && Elapsed >= TotalTime)
+			const float Phase = FMath::Frac(C.Elapsed * Speed);
+			const float Tri = (Phase < 0.5f) ? Phase * 2.0f : (1.0f - Phase) * 2.0f;
+			const float Scale = FMath::Lerp(MinScale, MaxScale, Eval(Tri));
+			C.Widget->SetRenderScale(FVector2D(Scale,Scale));
+		},
+		[](const UiAnim::FTweenContext& C)
 		{
-			W->SetRenderScale(Origin);
-			UiAnim::PulseAnims.Remove(WeakWidget);
-			OnFinished.ExecuteIfBound(W);
-			return false;
-		}
-		
-		const float Phase = FMath::Frac(Elapsed * Speed);
-		const float Tri = (Phase < 0.5f) ? Phase * 2.0f : (1.0f - Phase ) * 2.0f;
-		const float Scale = FMath::Lerp(MinScale, MaxScale,Eval(Tri));
-		W->SetRenderScale(FVector2D(Scale,Scale));
-		return true;
-	}));
-	UiAnim::PulseAnims.Add(WeakWidget, Anim);
+			C.Widget->SetRenderScale(C.Origin);
+		});
 }
 
 void UUiUtillities::StopWidgetAnimation(UWidget* Widget, EAnimType AnimType, bool bRestoreState)
 {
 	if (!Widget) return;
 	
-
-	
-	const bool bAll = (AnimType == EAnimType::All);
-	
-	if (bAll || AnimType == EAnimType::Fade)
+	auto StopOne = [Widget,bRestoreState](EAnimType Type)
 	{
-		UiAnim::Cancel(UiAnim::FadeAnims, Widget);
-	}
-	
-	if (bAll || AnimType == EAnimType::Shake)
-	{
-		const TOptional<FVector2D> ShakeOrigin = UiAnim::Cancel(UiAnim::ShakeAnims, Widget);
-		if (ShakeOrigin.IsSet() && bRestoreState)
+		const TOptional<FVector2D> Origin = UiAnim::Cancel(Widget, Type);
+		if (!Origin.IsSet() || !bRestoreState) return;
+		
+		switch (Type)
 		{
-			Widget->SetRenderTranslation(ShakeOrigin.GetValue());
+			case EAnimType::Shake: Widget->SetRenderTranslation(Origin.GetValue()); break;
+			case EAnimType::Pulse: Widget->SetRenderScale(Origin.GetValue()); break;
+			default: break;
 		}
-	}
+	};
 	
-	if (bAll || AnimType == EAnimType::Pulse)
+	if (AnimType == EAnimType::All)
 	{
-		const TOptional<FVector2D> PulseOrigin = UiAnim::Cancel(UiAnim::PulseAnims, Widget);
-		if (PulseOrigin.IsSet() && bRestoreState)
-		{
-			Widget->SetRenderScale(PulseOrigin.GetValue());
-		}
+		StopOne(EAnimType::Fade);
+		StopOne(EAnimType::Shake);
+		StopOne(EAnimType::Pulse);
+	}
+	else
+	{
+		StopOne(AnimType);
 	}
 }
