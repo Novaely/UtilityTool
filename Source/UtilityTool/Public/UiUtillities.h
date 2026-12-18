@@ -71,5 +71,5 @@ class UTILITYTOOL_API UUiUtillities : public UBlueprintFunctionLibrary
 	static void PulseWidget(UWidget* Widget, FOnUiAnimFinished OnFinished, const FUiAnimCurve& Curve, float MinScale = 1.0f, float MaxScale = 1.0f, float Speed = 2.0f, int32 NumPulses = 0);
 	
 	UFUNCTION(BlueprintCallable, Category = "UI Utilities|Animation")
-	static void StopWidgetAnimation(UWidget* Widget, EAnimType AnimType = EAnimType::All, bool bRestoreState = true); 
+	static void StopWidgetAnimation(UWidget* Widget, EAnimType AnimType = EAnimType::All, bool bRestoreState = true);
 };

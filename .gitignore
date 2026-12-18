@@ -15,7 +15,6 @@
 *.so
 *.dylib
 *.dll
-!Binaries/Win64/UnrealEditor-Projet_CouchGame.dll
 
 # Fortran module files
 *.mod
@@ -50,6 +49,7 @@ SourceArt/**/*.tga
 # Binary Files
 # Binaries/*
 Plugins/**/Binaries/*
+Binaries/Win64
 
 # Builds
 Build/*
